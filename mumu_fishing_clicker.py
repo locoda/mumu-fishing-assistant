@@ -32,6 +32,146 @@ BAIT_TEMPLATE_PATH = Path(__file__).resolve().parent / "assets" / "bait_icon_tem
 BAIT_CONFIRM_TEMPLATE_PATH = Path(__file__).resolve().parent / "assets" / "bait_confirm_template.npy"
 _BAIT_TEMPLATE_BGR: np.ndarray | None = None
 _BAIT_CONFIRM_TEMPLATE_BGR: np.ndarray | None = None
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+# Fixed reference-canvas boxes (x0, y0, x1, y1) for full-screen scene checks.
+SCENE_TITLE_BOX = (390, 25, 690, 105)        # "钓鱼大赛" title on the fishing screen
+SCENE_PUSH_BOX = (400, 1400, 690, 1590)      # PUSH button on the pinball home tab
+SCENE_NAV_BOX = (0, 1745, 1080, 1915)        # five-tab bottom navigation bar
+FISHING_ENTRY_SEARCH_BOX = (840, 380, 1080, 1350)  # right-hand event icon column
+SCENE_MATCH_MAX_ERROR = 35.0
+FISHING_ENTRY_MAX_ERROR = 40.0
+_SCENE_TEMPLATES: dict[str, np.ndarray | None] = {}
+
+
+def _scene_template(name: str) -> np.ndarray | None:
+    """Load an RGB template from assets as int16 BGR (cached)."""
+    if name not in _SCENE_TEMPLATES:
+        path = ASSETS_DIR / f"{name}_template.npy"
+        _SCENE_TEMPLATES[name] = (np.load(path, allow_pickle=False)[:, :, ::-1].astype(np.int16)
+                                  if path.is_file() else None)
+    return _SCENE_TEMPLATES[name]
+
+
+def _sample_box(bgr: np.ndarray, box: tuple[int, int, int, int], out_w: int, out_h: int,
+                reference_size: tuple[int, int]) -> np.ndarray:
+    """Nearest-neighbour sample a reference-canvas box from the frame at out_w×out_h."""
+    h, w = bgr.shape[:2]
+    reference_w, reference_h = reference_size
+    x0, y0, x1, y1 = box
+    # Sample at cell origins so a template stored as original[::k, ::k] lines up.
+    xs = np.clip(np.rint((x0 + np.arange(out_w) * (x1 - x0) / out_w) * w / reference_w).astype(int), 0, w - 1)
+    ys = np.clip(np.rint((y0 + np.arange(out_h) * (y1 - y0) / out_h) * h / reference_h).astype(int), 0, h - 1)
+    return bgr[np.ix_(ys, xs)].astype(np.int16)
+
+
+def _box_error_with(bgr: np.ndarray, template: np.ndarray, box: tuple[int, int, int, int],
+                    reference_size: tuple[int, int]) -> float:
+    observed = _sample_box(bgr, box, template.shape[1], template.shape[0], reference_size)
+    return float(np.abs(observed - template).mean())
+
+
+def _box_error(bgr: np.ndarray, name: str, box: tuple[int, int, int, int],
+               reference_size: tuple[int, int]) -> float:
+    template = _scene_template(name)
+    if template is None:
+        return float("inf")
+    observed = _sample_box(bgr, box, template.shape[1], template.shape[0], reference_size)
+    return float(np.abs(observed - template).mean())
+
+
+def detect_nav_bar(bgr: np.ndarray, reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H)) -> bool:
+    """True on any main tab: at least three of the five bottom tabs match."""
+    template = _scene_template("scene_nav_bar")
+    if template is None:
+        return False
+    observed = _sample_box(bgr, SCENE_NAV_BOX, template.shape[1], template.shape[0], reference_size)
+    # The selected tab is drawn differently, so compare tab by tab.
+    tabs = np.array_split(np.arange(template.shape[1]), 5)
+    matched = sum(float(np.abs(observed[:, cols] - template[:, cols]).mean()) <= SCENE_MATCH_MAX_ERROR
+                  for cols in tabs)
+    return matched >= 3
+
+
+def find_pinball_tab(
+    bgr: np.ndarray,
+    reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H),
+) -> tuple[int, int, float] | None:
+    """Return the tap point of the "弹珠台" tab if it is shown in the bottom bar."""
+    template = _scene_template("nav_pinball_tab")
+    if template is None:
+        return None
+    x0, y0, x1, y1 = SCENE_NAV_BOX
+    slot_w = (x1 - x0) / 5
+    best, best_slot = float("inf"), None
+    for slot in range(5):
+        box = (round(x0 + slot * slot_w), y0, round(x0 + (slot + 1) * slot_w), y1)
+        error = _box_error_with(bgr, template, box, reference_size)
+        if error < best:
+            best, best_slot = error, slot
+    if best_slot is None or best > SCENE_MATCH_MAX_ERROR:
+        return None
+    h, w = bgr.shape[:2]
+    reference_w, reference_h = reference_size
+    ref_x = x0 + (best_slot + 0.5) * slot_w
+    ref_y = (y0 + y1) / 2
+    return round(ref_x * w / reference_w), round(ref_y * h / reference_h), best
+
+
+def detect_home_page(bgr: np.ndarray, reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H)) -> bool:
+    """True on the pinball home tab (PUSH button visible)."""
+    return _box_error(bgr, "scene_push_button", SCENE_PUSH_BOX, reference_size) <= SCENE_MATCH_MAX_ERROR
+
+
+def detect_fishing_screen(bgr: np.ndarray, reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H)) -> bool:
+    """True when the "钓鱼大赛" title is visible and not dimmed by a dialog."""
+    return _box_error(bgr, "scene_fishing_title", SCENE_TITLE_BOX, reference_size) <= SCENE_MATCH_MAX_ERROR
+
+
+def find_fishing_entry(
+    bgr: np.ndarray,
+    reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H),
+) -> tuple[int, int, float] | None:
+    """Locate the fishing-event icon in the home page's right column.
+
+    Returns a tap point in frame pixels: a coarse 4 px grid search over the
+    column, then a ±4 px refine around the best hit.
+    """
+    template = _scene_template("fishing_entry_icon")
+    if template is None:
+        return None
+    step = 4
+    small = template[::step, ::step]
+    th, tw = small.shape[:2]
+    sx0, sy0, sx1, sy1 = FISHING_ENTRY_SEARCH_BOX
+    grid_w, grid_h = (sx1 - sx0) // step, (sy1 - sy0) // step
+    if grid_w < tw or grid_h < th:
+        return None
+    region = _sample_box(bgr, FISHING_ENTRY_SEARCH_BOX, grid_w, grid_h, reference_size)
+    windows = np.lib.stride_tricks.sliding_window_view(region, (th, tw, 3))[:, :, 0]
+    errors = np.abs(windows - small).mean(axis=(2, 3, 4))
+    iy, ix = np.unravel_index(int(np.argmin(errors)), errors.shape)
+    if float(errors[iy, ix]) > FISHING_ENTRY_MAX_ERROR * 1.5:
+        return None
+    # Refine around the coarse hit at full reference resolution.
+    full_h, full_w = template.shape[:2]
+    half = template[::2, ::2]
+    best, best_xy = float("inf"), (0, 0)
+    for dy in range(-step, step + 1):
+        for dx in range(-step, step + 1):
+            rx, ry = sx0 + ix * step + dx, sy0 + iy * step + dy
+            observed = _sample_box(bgr, (rx, ry, rx + half.shape[1] * 2, ry + half.shape[0] * 2),
+                                   half.shape[1], half.shape[0], reference_size)
+            error = float(np.abs(observed - half).mean())
+            if error < best:
+                best, best_xy = error, (rx, ry)
+    if best > FISHING_ENTRY_MAX_ERROR:
+        return None
+    ref_x = best_xy[0] + full_w / 2
+    ref_y = best_xy[1] + full_h / 2 + 30
+    h, w = bgr.shape[:2]
+    reference_w, reference_h = reference_size
+    # Tap the icon body: the template sits on the fish, a little above the icon center.
+    return round(ref_x * w / reference_w), round(ref_y * h / reference_h), best
 
 
 @dataclass
@@ -229,8 +369,11 @@ def detect_bait_confirm_button(
 
 def resolve_adb(requested: str | None) -> str:
     """Find ADB from an explicit path, environment, MuMu installs, or PATH."""
+    # Apps launched from Finder get a minimal PATH without Homebrew, so also
+    # check the usual Homebrew and Android SDK install locations.
     candidates = [requested, os.environ.get("MUMU_ADB"), MUMU_PRO_ADB, MUMU_LEGACY_ADB,
-                  shutil.which("adb")]
+                  shutil.which("adb"), "/opt/homebrew/bin/adb", "/usr/local/bin/adb",
+                  "~/Library/Android/sdk/platform-tools/adb"]
     for candidate in candidates:
         if candidate:
             candidate_path = Path(candidate).expanduser()
@@ -428,6 +571,8 @@ def main() -> int:
                         help="seconds to wait between confirmed bait placements (default: 3)")
     parser.add_argument("--bait-max-consecutive", type=int, default=4,
                         help="maximum confirmed placements per round (default: 4)")
+    parser.add_argument("--no-auto-enter", dest="auto_enter", action="store_false",
+                        help="do not open the fishing event when the game home page is detected")
     parser.add_argument("--wait-bait-cooldown", action="store_true",
                         help="wait one bait-check interval before the first bait check")
     parser.add_argument("--hold-min-ms", type=float, default=50.0, help="minimum randomized touch duration")
@@ -486,6 +631,12 @@ def main() -> int:
     bait_next_scan = started
     bait_round_count = 0
     first_bait_check_complete = not args.use_bait
+    # Home-page navigation: while the game's main tabs are showing, fallback
+    # taps would hit the pinball PUSH button, so open the fishing event instead.
+    on_main_page = False
+    scene_next_check = started
+    nav_next_allowed = started
+    nav_attempts = 0
 
     try:
         with ScrcpyClient(config) as client, ThreadPoolExecutor(max_workers=1, thread_name_prefix="touch") as touch_worker:
@@ -535,7 +686,10 @@ def main() -> int:
                 tap_future = None
                 return True
 
-            if args.start and not args.use_bait:
+            if args.start and args.auto_enter and detect_nav_bar(first, args.reference_size):
+                print("启动时在游戏主页：先进入钓鱼活动，再开始钓鱼", flush=True)
+                on_main_page = True
+            elif args.start and not args.use_bait:
                 print("启动钓鱼：点击", flush=True)
                 interval = periodic_interval()
                 last_click = tap_button(interval)
@@ -557,7 +711,7 @@ def main() -> int:
                 frame_times.append(now)
                 bait_checking_now = False
                 if args.use_bait:
-                    if bait_stage == "idle" and now >= bait_next_check and ready_for_touch:
+                    if bait_stage == "idle" and now >= bait_next_check and ready_for_touch and not on_main_page:
                         bait_checking_now = True
                         bait_position = detect_bait_icon(frame, args.reference_size)
                         first_bait_check_complete = True
@@ -613,7 +767,44 @@ def main() -> int:
                                 print(f"冷却 {args.bait_use_interval:.1f}s 后继续打窝；"
                                       f"鱼饵中心=({bait_x},{bait_y})，匹配误差={match_error:.1f}", flush=True)
                 gauge = detect_gauge(frame, yellow_history, args.reference_size)
-                if (start_pending and bait_stage == "idle" and first_bait_check_complete and
+                if gauge is not None:
+                    on_main_page = False
+                elif args.auto_enter and now >= scene_next_check:
+                    scene_next_check = now + 0.5
+                    was_on_main_page = on_main_page
+                    on_main_page = detect_nav_bar(frame, args.reference_size)
+                    if was_on_main_page and not on_main_page:
+                        nav_attempts = 0
+                        # Give the fishing screen time to settle before fallback taps.
+                        next_periodic_click = max(next_periodic_click, now + 1.5)
+                        print("已离开游戏主页", flush=True)
+                    if (on_main_page and bait_stage == "idle" and ready_for_touch and
+                            now >= nav_next_allowed):
+                        if detect_home_page(frame, args.reference_size):
+                            entry = find_fishing_entry(frame, args.reference_size)
+                            if entry is not None:
+                                entry_x, entry_y, entry_error = entry
+                                nav_attempts += 1
+                                print(f"检测到游戏主页：点击钓鱼活动入口 ({entry_x},{entry_y})，"
+                                      f"匹配误差={entry_error:.1f}，第 {nav_attempts} 次", flush=True)
+                                tap_detected_target(entry_x, entry_y)
+                                ready_for_touch = False
+                            else:
+                                print("在游戏主页，但没找到钓鱼活动入口；暂停点击，等待手动进入", flush=True)
+                        else:
+                            pinball_tab = find_pinball_tab(frame, args.reference_size)
+                            if pinball_tab is not None:
+                                tab_x, tab_y, tab_error = pinball_tab
+                                nav_attempts += 1
+                                print(f"在其他主页标签：点「弹珠台」({tab_x},{tab_y})，"
+                                      f"匹配误差={tab_error:.1f}", flush=True)
+                                tap_detected_target(tab_x, tab_y)
+                                ready_for_touch = False
+                            else:
+                                print("在游戏主页，但没找到「弹珠台」标签；暂停点击，等待手动进入", flush=True)
+                        # Back off if repeated taps do not leave the home page.
+                        nav_next_allowed = now + (3.0 if nav_attempts < 5 else 30.0)
+                if (start_pending and not on_main_page and bait_stage == "idle" and first_bait_check_complete and
                         not bait_checking_now and ready_for_touch):
                     print("首次鱼饵检查/打窝完成：启动钓鱼", flush=True)
                     interval = periodic_interval()
@@ -696,7 +887,7 @@ def main() -> int:
                             yellow_history.clear()
 
                     if (bait_stage == "idle" and not bait_checking_now and not start_pending and
-                            args.start and now >= next_periodic_click and
+                            not on_main_page and args.start and now >= next_periodic_click and
                             now >= next_click_allowed and ready_for_touch):
                         print(f"未检测到浮标：按设定间隔拉钩点击，基准坐标 {tap_x},{tap_y}", flush=True)
                         interval = periodic_interval()

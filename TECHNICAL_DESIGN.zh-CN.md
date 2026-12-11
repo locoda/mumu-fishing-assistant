@@ -48,6 +48,16 @@ MuMu 安卓实例 ── ADB ── scrcpy H.264 实时流 ── Python / NumPy
 - 暖色候选区域、青色徽记和图标模板共同识别鱼饵；绿色长按钮经颜色组件与模板复核。两个模板位于 `assets/bait_icon_template.npy` 和 `assets/bait_confirm_template.npy`。
 - 检测间隔、连续打窝上限、打窝间隔和是否启动后等待冷却，均可在齿轮设置中调整。
 
+## 主页自动进入钓鱼
+
+- 没有识别到进度条时，每 0.5 秒检查一次当前画面。底部五个标签中至少 3 个与模板一致，就认为在游戏主页；这时暂停无浮标兜底点击、鱼饵检查和启动点击，避免点到弹珠台的 PUSH 按钮。
+- 看到 PUSH 按钮（弹珠台页）时，在右侧活动图标列搜索钓鱼活动图标（4 px 粗搜，再 ±4 px 精修），点击图标；在其他标签则在底部五个位置里找「弹珠台」标签并点击（这个位置有时显示「营地」，所以按图标找，不写死坐标）。连续 5 次仍停在主页，就改为每 30 秒重试一次。
+- 离开主页后等 1.5 秒再恢复兜底点击。启动时如果已在主页，跳过首次点击，先进入活动。
+- 从 Finder 启动的 app 没有 Homebrew 的 PATH，所以 adb 还会在 `/opt/homebrew/bin`、`/usr/local/bin` 和 Android SDK 目录里找。
+- 模板来自 BlueStacks 1080×1920 截图：`assets/scene_nav_bar_template.npy`、`nav_pinball_tab_template.npy`、`scene_push_button_template.npy`、`fishing_entry_icon_template.npy`，以及钓鱼界面标题 `scene_fishing_title_template.npy`（目前只提供检测函数）。活动图标换图或主页布局改变时需要重新截取。
+- 排名、图鉴等钓鱼子页面没有底部标签栏，不在这套逻辑里，仍按原来的兜底点击处理。
+- 用 `--no-auto-enter` 关闭。
+
 ## macOS 控制器
 
 AppKit `NSPanel` 提供置顶启停窗。齿轮设置面板可修改按钮中心坐标、每轴随机偏移、浮标阶段最短冷却和额外延时、浮标时机偏移（毫秒，正值延后、负值提前）、无浮标基准间隔和对称抖动，以及参考画布宽高。设置保存在本机，保存后下次启动助手生效。按钮启动项目虚拟环境中的 Python 脚本，状态刷新时也扫描同一脚本进程，便于发现从终端启动的实例。关闭窗口只会隐藏，重新打开应用可恢复。控制器日志写到 `~/Library/Logs/MumuFishingAssistant.log`。
