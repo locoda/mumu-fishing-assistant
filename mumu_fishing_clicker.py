@@ -102,26 +102,27 @@ def _numeral_mask(bgr_patch: np.ndarray) -> np.ndarray:
     return bgr_patch.min(axis=2) > 190
 
 
-# Clover (luck) countdown under the luck badge, bottom-left of the idle screen.
-LUCK_TIMER_BOX = (40, 1496, 190, 1556)
+# Clover (luck) badge, bottom-left of the idle screen: the big number is the
+# luck value (rod level 1-4 plus up to 4 bait effects), a countdown below it.
+LUCK_BOX = (40, 1396, 190, 1556)
 LUCK_TIMER_PATTERN = re.compile(r"(\d{1,2})\s*[:：.]\s*(\d{2})")
 
 
-def read_luck_timer(bgr: np.ndarray, helper: str,
-                    reference_size: tuple[int, int] = (1080, 1920)) -> int | None:
-    """Seconds left on the clover timer, or None when it can't be read.
+def read_luck_status(bgr: np.ndarray, helper: str,
+                     reference_size: tuple[int, int] = (1080, 1920)) -> tuple[int | None, bool]:
+    """(luck value or None, whether any clover text was found at all).
 
     OCR runs through the controller app's own binary (macOS Vision), passed in
     as --ocr-helper, so the script needs no extra Python package.
     """
     h, w = bgr.shape[:2]
     sx, sy = w / reference_size[0], h / reference_size[1]
-    x0, y0, x1, y1 = LUCK_TIMER_BOX
+    x0, y0, x1, y1 = LUCK_BOX
     crop = bgr[round(y0 * sy):round(y1 * sy), round(x0 * sx):round(x1 * sx), ::-1]
     if crop.size == 0:
-        return None
-    # Upscale small crops: Vision reads tiny digits more reliably at 2-3×.
-    scale = max(1, round(120 / crop.shape[0]))
+        return None, False
+    # Upscale: Vision reads the stylised clover digit far better at ~240 px tall.
+    scale = max(1, round(240 / crop.shape[0]))
     if scale > 1:
         crop = np.repeat(np.repeat(crop, scale, axis=0), scale, axis=1)
     crop = np.ascontiguousarray(crop, dtype=np.uint8)
@@ -129,12 +130,13 @@ def read_luck_timer(bgr: np.ndarray, helper: str,
         result = subprocess.run([helper, "--ocr-rgb", str(crop.shape[1]), str(crop.shape[0])],
                                 input=crop.tobytes(), capture_output=True, timeout=8)
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    match = LUCK_TIMER_PATTERN.search(result.stdout.decode("utf-8", "replace"))
-    if not match:
-        return None
-    minutes, seconds = int(match.group(1)), int(match.group(2))
-    return minutes * 60 + seconds if seconds < 60 else None
+        return None, False
+    text = result.stdout.decode("utf-8", "replace")
+    found = bool(text.strip())
+    # Drop the countdown; what remains is the clover number, e.g. "(3)" or "3".
+    text = LUCK_TIMER_PATTERN.sub(" ", text)
+    match = re.search(r"(?<!\d)([1-8])(?!\d)", text)
+    return (int(match.group(1)) if match else None), found
 
 
 def detect_rod_multiplier(
@@ -676,10 +678,10 @@ def main() -> int:
                         help="bobber tap timing offset in milliseconds; positive delays, negative advances (default: 0)")
     parser.add_argument("--max-size", type=int, default=1920, help="scrcpy longest side; 1920 keeps native resolution")
     parser.add_argument("--max-fps", type=int, default=60, help="scrcpy video frame rate")
-    parser.add_argument("--luck-min-seconds", type=int, default=0,
-                        help="stop once the clover (luck) timer shows fewer seconds than this; 0 = ignore it")
+    parser.add_argument("--luck-min-value", type=int, default=0,
+                        help="stop once the clover luck value drops below this; 0 = ignore it")
     parser.add_argument("--ocr-helper", default=None,
-                        help="the controller app binary, used to read the clover timer (macOS Vision)")
+                        help="the controller app binary, used to read the clover badge (macOS Vision)")
     parser.add_argument("--debug-every", type=float, default=0.5, help="seconds between diagnostic log lines")
     args = parser.parse_args()
     if args.interval_jitter is not None:
@@ -690,14 +692,14 @@ def main() -> int:
             args.bobber_jitter < 0 or min(args.reference_size) <= 0 or
             not math.isfinite(args.bobber_time_offset_ms) or abs(args.bobber_time_offset_ms) > 5000 or
             args.bait_check_interval <= 0 or args.bait_use_interval <= 0 or
-            args.bait_max_consecutive < 1 or args.rod_budget < 0 or args.luck_min_seconds < 0 or
+            args.bait_max_consecutive < 1 or args.rod_budget < 0 or args.luck_min_value < 0 or
             args.button[0] < 0 or args.button[1] < 0 or
             args.button[0] >= args.reference_size[0] or args.button[1] >= args.reference_size[1]):
         parser.error("intervals and canvas dimensions must be positive, jitters nonnegative, time offset within ±5000 ms, and the button within the reference canvas")
 
-    if args.luck_min_seconds and not (args.ocr_helper and os.access(args.ocr_helper, os.X_OK)):
-        print("幸运草计时需要读屏程序（--ocr-helper，悬浮窗启动会自动带上）；本次不看幸运草计时", flush=True)
-        args.luck_min_seconds = 0
+    if args.luck_min_value and not (args.ocr_helper and os.access(args.ocr_helper, os.X_OK)):
+        print("幸运值检测需要读屏程序（--ocr-helper，悬浮窗启动会自动带上）；本次不看幸运值", flush=True)
+        args.luck_min_value = 0
 
     args.adb = resolve_adb(args.adb)
     serial = get_device(args.adb, args.serial)
@@ -740,12 +742,13 @@ def main() -> int:
     # disappears after the cast tap; some rounds end without a bobber gauge,
     # so the gauge is not a reliable cast counter.
     rod_control = args.rod_budget > 0 or args.rod_multiplier != "keep"
-    # Clover timer: read in the background on the idle (coin showing) screen.
-    luck_executor = ThreadPoolExecutor(max_workers=1) if args.luck_min_seconds else None
+    # Clover luck value: read in the background on the idle (coin showing) screen.
+    luck_executor = ThreadPoolExecutor(max_workers=1) if args.luck_min_value else None
     luck_future: Future | None = None
     luck_next_check = started
     luck_seen = False
     luck_misses = 0
+    luck_low_reads = 0
     rods_spent = 0
     # Safety guards. A real bobber never sits still for long, so a "bobber"
     # that stays put is a misread of some other page. Unknown screens first
@@ -842,28 +845,29 @@ def main() -> int:
                 frame_times.append(now)
                 if luck_executor is not None:
                     if luck_future is not None and luck_future.done():
-                        luck_left = luck_future.result()
+                        luck_value, luck_found = luck_future.result()
                         luck_future = None
-                        if luck_left is not None:
+                        if luck_value is not None:
                             luck_seen, luck_misses = True, 0
-                            print(f"幸运草计时剩 {luck_left // 60:02d}:{luck_left % 60:02d}", flush=True)
-                            if luck_left < args.luck_min_seconds:
-                                print(f"幸运草计时低于 {args.luck_min_seconds // 60} 分 "
-                                      f"{args.luck_min_seconds % 60} 秒；停止", flush=True)
+                            print(f"幸运值 {luck_value}", flush=True)
+                            # Two low reads in a row, so one OCR slip can't end the run.
+                            luck_low_reads = luck_low_reads + 1 if luck_value < args.luck_min_value else 0
+                            if luck_low_reads >= 2:
+                                print(f"幸运值 {luck_value} 低于 {args.luck_min_value}；停止", flush=True)
                                 break
-                        elif luck_seen:
+                        elif luck_seen and not luck_found:
                             luck_misses += 1
-                            # The timer was readable before and has been gone from
+                            # The clover was readable before and has been gone from
                             # the idle screen for about a minute: luck has run out.
                             if luck_misses >= 6:
-                                print("幸运草计时已消失（幸运值应已结束）；停止", flush=True)
+                                print("幸运草已消失（幸运值应已结束）；停止", flush=True)
                                 break
                     if (luck_future is None and now >= luck_next_check and
                             not on_main_page and now <= fishing_context_until and
                             detect_rod_multiplier(frame, args.reference_size) is not None):
                         luck_next_check = now + 10.0
                         luck_future = luck_executor.submit(
-                            read_luck_timer, np.array(frame, copy=True), args.ocr_helper, args.reference_size)
+                            read_luck_status, np.array(frame, copy=True), args.ocr_helper, args.reference_size)
                 bait_checking_now = False
                 if args.use_bait:
                     if (bait_stage == "idle" and now >= bait_next_check and ready_for_touch and

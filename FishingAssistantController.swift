@@ -56,7 +56,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "settings.waitBaitCooldown": false,
             "settings.rodBudget": 0,
             "settings.rodMultiplier": "keep",
-            "settings.luckMinMinutes": 0.0
+            "settings.luckMinValue": 0
         ])
         buildWindow()
         refreshStatus()
@@ -200,7 +200,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("baitCheckInterval", "鱼饵检测冷却（秒）"),
             ("baitMaxConsecutive", "每轮最多连续打窝次数"),
             ("baitUseInterval", "连续打窝间隔（秒）"),
-            ("luckMinMinutes", "幸运草计时低于几分钟就停（0 = 不管）")
+            ("luckMinValue", "幸运值低于几就停（0 = 不管）")
         ]
         let defaults = UserDefaults.standard
         settingFields.removeAll()
@@ -272,7 +272,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let baitCheckInterval = number("baitCheckInterval"), baitCheckInterval > 0,
               let baitMaxConsecutive = integer("baitMaxConsecutive"), (1...20).contains(baitMaxConsecutive),
               let baitUseInterval = number("baitUseInterval"), baitUseInterval > 0,
-              let luckMinMinutes = number("luckMinMinutes"), luckMinMinutes >= 0, luckMinMinutes < 600 else {
+              let luckMinValue = integer("luckMinValue"), (0...8).contains(luckMinValue) else {
             let alert = NSAlert()
             alert.messageText = "设置值无效"
             alert.informativeText = "请填写有效的正数；按钮中心应位于参考画布范围内，非浮标抖动需小于间隔。"
@@ -294,7 +294,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         defaults.set(baitCheckInterval, forKey: "settings.baitCheckInterval")
         defaults.set(baitMaxConsecutive, forKey: "settings.baitMaxConsecutive")
         defaults.set(baitUseInterval, forKey: "settings.baitUseInterval")
-        defaults.set(luckMinMinutes, forKey: "settings.luckMinMinutes")
+        defaults.set(luckMinValue, forKey: "settings.luckMinValue")
         defaults.set(waitBaitCooldownCheckbox.state == .on, forKey: "settings.waitBaitCooldown")
         cancelSettings()
     }
@@ -339,11 +339,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "--rod-budget", String(max(0, settings.integer(forKey: "settings.rodBudget"))),
             "--rod-multiplier", settings.string(forKey: "settings.rodMultiplier") ?? "keep"
         ]
-        let luckMinMinutes = settings.double(forKey: "settings.luckMinMinutes")
-        if luckMinMinutes > 0, let helper = Bundle.main.executablePath {
-            // This same binary reads the clover timer for the script (see runOCRHelper).
-            arguments += ["--luck-min-seconds", String(Int((luckMinMinutes * 60).rounded())),
-                          "--ocr-helper", helper]
+        let luckMinValue = settings.integer(forKey: "settings.luckMinValue")
+        if luckMinValue > 0, let helper = Bundle.main.executablePath {
+            // This same binary reads the clover badge for the script (see runOCRHelper).
+            arguments += ["--luck-min-value", String(luckMinValue), "--ocr-helper", helper]
         }
         if settings.bool(forKey: "settings.useBait") {
             arguments += [
@@ -434,7 +433,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 /// `FishingAssistantController --ocr-rgb WIDTH HEIGHT` reads raw RGB bytes from
 /// stdin and prints each line of text Vision finds. The Python script uses it to
-/// read the clover (luck) timer, so it needs no OCR package of its own.
+/// read the clover (luck) value, so it needs no OCR package of its own.
 func runOCRHelper(width: Int, height: Int) -> Int32 {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     guard width > 0, height > 0, data.count == width * height * 3,
