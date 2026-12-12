@@ -38,6 +38,10 @@ SCENE_TITLE_BOX = (390, 25, 690, 105)        # "钓鱼大赛" title on the fishi
 SCENE_PUSH_BOX = (400, 1400, 690, 1590)      # PUSH button on the pinball home tab
 SCENE_NAV_BOX = (0, 1745, 1080, 1915)        # five-tab bottom navigation bar
 FISHING_ENTRY_SEARCH_BOX = (840, 380, 1080, 1350)  # right-hand event icon column
+POPUP_CLOSE_BOX = (950, 45, 1060, 155)       # round × on full-screen shop pop-ups (e.g. 首充特惠)
+ROD_BADGE_BOX = (688, 1440, 778, 1528)       # multiplier coin next to the cast button
+ROD_BADGE_TAP = (733, 1483)
+ROD_MULTIPLIERS = (1, 2, 3, 5, 10, 20)       # tap order cycles through these, then back to ×1
 SCENE_MATCH_MAX_ERROR = 35.0
 FISHING_ENTRY_MAX_ERROR = 40.0
 _SCENE_TEMPLATES: dict[str, np.ndarray | None] = {}
@@ -92,6 +96,38 @@ def detect_nav_bar(bgr: np.ndarray, reference_size: tuple[int, int] = (REFERENCE
     return matched >= 3
 
 
+def _numeral_mask(bgr_patch: np.ndarray) -> np.ndarray:
+    # The multiplier numerals are near-white; the coin is yellow or purple.
+    return bgr_patch.min(axis=2) > 190
+
+
+def detect_rod_multiplier(
+    bgr: np.ndarray,
+    reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H),
+) -> int | None:
+    """Read the ×N coin beside the cast button; None when it is not shown.
+
+    The coin is only drawn on the idle fishing screen, before a cast.
+    """
+    best, best_value = float("inf"), None
+    observed_mask = None
+    for value in ROD_MULTIPLIERS:
+        template = _scene_template(f"rod_multiplier_x{value}")
+        if template is None:
+            continue
+        if observed_mask is None:
+            observed = _sample_box(bgr, ROD_BADGE_BOX, template.shape[1], template.shape[0], reference_size)
+            observed_mask = _numeral_mask(observed)
+            if observed_mask.sum() < 30:
+                return None
+        template_mask = _numeral_mask(template)
+        union = int((observed_mask | template_mask).sum())
+        error = int((observed_mask ^ template_mask).sum()) / max(1, union)
+        if error < best:
+            best, best_value = error, value
+    return best_value if best <= 0.2 else None
+
+
 def find_pinball_tab(
     bgr: np.ndarray,
     reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H),
@@ -115,6 +151,19 @@ def find_pinball_tab(
     ref_x = x0 + (best_slot + 0.5) * slot_w
     ref_y = (y0 + y1) / 2
     return round(ref_x * w / reference_w), round(ref_y * h / reference_h), best
+
+
+def find_popup_close(
+    bgr: np.ndarray,
+    reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H),
+) -> tuple[int, int] | None:
+    """Tap point of the top-right × on a shop pop-up, if one is showing."""
+    if _box_error(bgr, "popup_close_x", POPUP_CLOSE_BOX, reference_size) > SCENE_MATCH_MAX_ERROR:
+        return None
+    h, w = bgr.shape[:2]
+    reference_w, reference_h = reference_size
+    x0, y0, x1, y1 = POPUP_CLOSE_BOX
+    return round((x0 + x1) / 2 * w / reference_w), round((y0 + y1) / 2 * h / reference_h)
 
 
 def detect_home_page(bgr: np.ndarray, reference_size: tuple[int, int] = (REFERENCE_W, REFERENCE_H)) -> bool:
@@ -571,6 +620,12 @@ def main() -> int:
                         help="seconds to wait between confirmed bait placements (default: 3)")
     parser.add_argument("--bait-max-consecutive", type=int, default=4,
                         help="maximum confirmed placements per round (default: 4)")
+    parser.add_argument("--rod-budget", type=int, default=0,
+                        help="stop after casts that spend this many rods in total (0 = no limit)")
+    parser.add_argument("--rod-multiplier", default="keep",
+                        choices=["keep", "auto", *(str(m) for m in ROD_MULTIPLIERS)],
+                        help="rod multiplier before each cast: keep the game's current one, a fixed "
+                             "value, or auto (largest that fits the remaining budget)")
     parser.add_argument("--no-auto-enter", dest="auto_enter", action="store_false",
                         help="do not open the fishing event when the game home page is detected")
     parser.add_argument("--wait-bait-cooldown", action="store_true",
@@ -595,7 +650,7 @@ def main() -> int:
             args.bobber_jitter < 0 or min(args.reference_size) <= 0 or
             not math.isfinite(args.bobber_time_offset_ms) or abs(args.bobber_time_offset_ms) > 5000 or
             args.bait_check_interval <= 0 or args.bait_use_interval <= 0 or
-            args.bait_max_consecutive < 1 or
+            args.bait_max_consecutive < 1 or args.rod_budget < 0 or
             args.button[0] < 0 or args.button[1] < 0 or
             args.button[0] >= args.reference_size[0] or args.button[1] >= args.reference_size[1]):
         parser.error("intervals and canvas dimensions must be positive, jitters nonnegative, time offset within ±5000 ms, and the button within the reference canvas")
@@ -637,6 +692,31 @@ def main() -> int:
     scene_next_check = started
     nav_next_allowed = started
     nav_attempts = 0
+    # Rod budget / multiplier control. A cast is counted when the ×N coin
+    # disappears after the cast tap; some rounds end without a bobber gauge,
+    # so the gauge is not a reliable cast counter.
+    rod_control = args.rod_budget > 0 or args.rod_multiplier != "keep"
+    rods_spent = 0
+    # Safety guards. A real bobber never sits still for long, so a "bobber"
+    # that stays put is a misread of some other page. Unknown screens first
+    # pause fallback taps, then stop the script.
+    marker_track: deque[tuple[float, float]] = deque()
+    gauge_stationary = False
+    stationary_logged = False
+    unknown_since: float | None = None
+    watchdog_next = started
+    # Taps are only sent in a confirmed fishing context: the "钓鱼大赛" title was
+    # seen recently, or a moving bobber gauge has continued from it. Anything
+    # else (shop pop-ups, other pages) gets no taps at all.
+    fishing_context_until = float("-inf")
+    popup_next_close = started
+    popup_closes = 0
+    casts_done = 0
+    pending_cast_multiplier: int | None = None
+    pending_cast_at = 0.0
+    unavailable_multipliers: set[int] = set()
+    badge_target: int | None = None
+    badge_taps = 0
 
     try:
         with ScrcpyClient(config) as client, ThreadPoolExecutor(max_workers=1, thread_name_prefix="touch") as touch_worker:
@@ -689,7 +769,8 @@ def main() -> int:
             if args.start and args.auto_enter and detect_nav_bar(first, args.reference_size):
                 print("启动时在游戏主页：先进入钓鱼活动，再开始钓鱼", flush=True)
                 on_main_page = True
-            elif args.start and not args.use_bait:
+            elif (args.start and not args.use_bait and not rod_control and
+                  detect_fishing_screen(first, args.reference_size)):
                 print("启动钓鱼：点击", flush=True)
                 interval = periodic_interval()
                 last_click = tap_button(interval)
@@ -711,7 +792,8 @@ def main() -> int:
                 frame_times.append(now)
                 bait_checking_now = False
                 if args.use_bait:
-                    if bait_stage == "idle" and now >= bait_next_check and ready_for_touch and not on_main_page:
+                    if (bait_stage == "idle" and now >= bait_next_check and ready_for_touch and
+                            not on_main_page and now <= fishing_context_until):
                         bait_checking_now = True
                         bait_position = detect_bait_icon(frame, args.reference_size)
                         first_bait_check_complete = True
@@ -767,6 +849,49 @@ def main() -> int:
                                 print(f"冷却 {args.bait_use_interval:.1f}s 后继续打窝；"
                                       f"鱼饵中心=({bait_x},{bait_y})，匹配误差={match_error:.1f}", flush=True)
                 gauge = detect_gauge(frame, yellow_history, args.reference_size)
+                if gauge is None or gauge.marker_x is None:
+                    if marker_track and now - marker_track[-1][0] > 1.0:
+                        marker_track.clear()
+                        gauge_stationary = stationary_logged = False
+                if now >= watchdog_next:
+                    watchdog_next = now + 0.5
+                    if detect_fishing_screen(frame, args.reference_size):
+                        fishing_context_until = max(fishing_context_until, now + 8.0)
+                    known = bait_stage != "idle" or on_main_page or now <= fishing_context_until
+                    if known:
+                        if unknown_since is not None:
+                            print("回到钓鱼界面/主页，恢复", flush=True)
+                        unknown_since = None
+                        popup_closes = 0
+                    elif (ready_for_touch and now >= popup_next_close and
+                          (close_point := find_popup_close(frame, args.reference_size)) is not None):
+                        popup_closes += 1
+                        if popup_closes > 5:
+                            print("弹窗关了 5 次还在，停止，请手动处理", flush=True)
+                            break
+                        print(f"发现弹窗：点右上角 × 关闭 {close_point}", flush=True)
+                        tap_detected_target(*close_point)
+                        ready_for_touch = False
+                        popup_next_close = now + 3.0
+                        unknown_since = unknown_since or now
+                    elif unknown_since is None:
+                        unknown_since = now
+                        print("当前画面不是钓鱼界面或主页：不点击；30 秒内回不来就停止", flush=True)
+                    elif now - unknown_since >= 30.0:
+                        print("连续 30 秒认不出当前画面，为避免乱点已停止。"
+                              "请关掉弹窗、回到钓鱼界面后重新启动。", flush=True)
+                        break
+                if pending_cast_multiplier is not None:
+                    if detect_rod_multiplier(frame, args.reference_size) is None:
+                        rods_spent += pending_cast_multiplier
+                        casts_done += 1
+                        budget_text = f"/{args.rod_budget}" if args.rod_budget else ""
+                        print(f"第 {casts_done} 竿（×{pending_cast_multiplier}）已甩出；"
+                              f"已用钓竿 {rods_spent}{budget_text}", flush=True)
+                        pending_cast_multiplier = None
+                    elif now - pending_cast_at > 2.5:
+                        print("甩竿点击没生效（倍率按钮还在），重试", flush=True)
+                        pending_cast_multiplier = None
                 if gauge is not None:
                     on_main_page = False
                 elif args.auto_enter and now >= scene_next_check:
@@ -804,13 +929,18 @@ def main() -> int:
                                 print("在游戏主页，但没找到「弹珠台」标签；暂停点击，等待手动进入", flush=True)
                         # Back off if repeated taps do not leave the home page.
                         nav_next_allowed = now + (3.0 if nav_attempts < 5 else 30.0)
-                if (start_pending and not on_main_page and bait_stage == "idle" and first_bait_check_complete and
+                if (start_pending and not on_main_page and now <= fishing_context_until and
+                        bait_stage == "idle" and first_bait_check_complete and
                         not bait_checking_now and ready_for_touch):
-                    print("首次鱼饵检查/打窝完成：启动钓鱼", flush=True)
-                    interval = periodic_interval()
-                    last_click = tap_button(interval)
-                    next_periodic_click = last_click + interval
                     start_pending = False
+                    if rod_control:
+                        # The cast waits for the multiplier check in the fallback branch.
+                        print("首次鱼饵检查/打窝完成：先确认钓竿倍率再开始", flush=True)
+                    else:
+                        print("首次鱼饵检查/打窝完成：启动钓鱼", flush=True)
+                        interval = periodic_interval()
+                        last_click = tap_button(interval)
+                        next_periodic_click = last_click + interval
                 if gauge is not None and gauge.marker_x is not None:
                     last_marker_seen = now
                     low, high = gauge.left + args.margin, gauge.right - args.margin
@@ -822,6 +952,18 @@ def main() -> int:
                     else:
                         marker_inside_since = None
                     history.append((now, x))
+                    marker_track.append((now, x))
+                    while marker_track and now - marker_track[0][0] > 3.5:
+                        marker_track.popleft()
+                    track_xs = [p for _, p in marker_track]
+                    gauge_stationary = (now - marker_track[0][0] >= 3.0 and
+                                        max(track_xs) - min(track_xs) < 6)
+                    if gauge_stationary and not stationary_logged:
+                        print("浮标 3 秒没动，疑似误识别（可能不在钓鱼界面）：暂停浮标点击", flush=True)
+                    stationary_logged = gauge_stationary
+                    gauge_trusted = now <= fishing_context_until and not gauge_stationary
+                    if gauge_trusted:
+                        fishing_context_until = max(fishing_context_until, now + 6.0)
                     velocity = 0.0
                     if len(history) >= 3:
                         t0 = history[0][0]
@@ -849,6 +991,7 @@ def main() -> int:
                     # gates touch dispatch only; it never pauses tracking or ETA updates.
                     should_click = (inside and inside_delay_met) or predicted_entry
                     if (bait_stage == "idle" and not bait_checking_now and not start_pending and should_click and
+                            gauge_trusted and
                             now >= next_click_allowed and ready_for_touch):
                         eta = 0.0 if inside else max(0.0, float(entering_eta or 0.0))
                         print(f"命中窗口：浮标 x={x:.1f}，v={velocity:+.0f}px/s，"
@@ -888,11 +1031,57 @@ def main() -> int:
 
                     if (bait_stage == "idle" and not bait_checking_now and not start_pending and
                             not on_main_page and args.start and now >= next_periodic_click and
+                            now <= fishing_context_until and
                             now >= next_click_allowed and ready_for_touch):
-                        print(f"未检测到浮标：按设定间隔拉钩点击，基准坐标 {tap_x},{tap_y}", flush=True)
-                        interval = periodic_interval()
-                        issued = tap_button(interval)
-                        next_periodic_click = issued + interval
+                        multiplier_now = detect_rod_multiplier(frame, args.reference_size) if rod_control else None
+                        if multiplier_now is not None and pending_cast_multiplier is not None:
+                            pass  # cast just sent; wait for the coin to disappear
+                        elif multiplier_now is None:
+                            print(f"未检测到浮标：按设定间隔拉钩点击，基准坐标 {tap_x},{tap_y}", flush=True)
+                            interval = periodic_interval()
+                            issued = tap_button(interval)
+                            next_periodic_click = issued + interval
+                        else:
+                            # Idle screen, about to cast: settle the multiplier first.
+                            remaining = args.rod_budget - rods_spent if args.rod_budget else None
+                            if args.rod_multiplier == "auto" and remaining is not None:
+                                fits = [m for m in ROD_MULTIPLIERS
+                                        if m not in unavailable_multipliers and m <= remaining]
+                                want = max(fits) if fits else None
+                            elif args.rod_multiplier in ("keep", "auto"):
+                                want = multiplier_now  # auto without a budget keeps the current one
+                            else:
+                                want = int(args.rod_multiplier)
+                                if want in unavailable_multipliers:
+                                    print(f"倍率 ×{want} 在游戏里选不到（可能钓竿不够）；停止", flush=True)
+                                    break
+                            if want is None or (remaining is not None and want > remaining):
+                                print(f"钓竿预算已用完：共 {casts_done} 竿，用掉 {rods_spent} 支"
+                                      f"（预算 {args.rod_budget}）；停止", flush=True)
+                                break
+                            if want != multiplier_now:
+                                if badge_target != want:
+                                    badge_target, badge_taps = want, 0
+                                if badge_taps >= len(ROD_MULTIPLIERS):
+                                    # A full cycle never showed it: the game hides it (too few rods).
+                                    print(f"转了一圈没出现 ×{want}，视为不可用", flush=True)
+                                    unavailable_multipliers.add(want)
+                                    badge_target, badge_taps = None, 0
+                                else:
+                                    badge_x = round(ROD_BADGE_TAP[0] * w / args.reference_size[0])
+                                    badge_y = round(ROD_BADGE_TAP[1] * h / args.reference_size[1])
+                                    print(f"当前倍率 ×{multiplier_now}，目标 ×{want}：点倍率按钮", flush=True)
+                                    tap_detected_target(badge_x, badge_y)
+                                    badge_taps += 1
+                                next_periodic_click = now + 1.0
+                            else:
+                                badge_target, badge_taps = None, 0
+                                print(f"倍率 ×{multiplier_now}：甩竿", flush=True)
+                                interval = periodic_interval()
+                                issued = tap_button(interval)
+                                next_periodic_click = issued + interval
+                                pending_cast_multiplier = multiplier_now
+                                pending_cast_at = now
                     if now - last_log >= 1.0:
                         print("等待黄色区间/浮标…", flush=True)
                         last_log = now
