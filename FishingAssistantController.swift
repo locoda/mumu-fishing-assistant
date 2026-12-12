@@ -29,6 +29,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var baitToggle: NSButton!
     private var waitBaitCooldownCheckbox: NSButton!
     private var rodMultiplierPopup: NSPopUpButton!
+    private var rodBudgetField: NSTextField!
     private let rodMultiplierOptions: [(String, String)] = [
         ("keep", "保持游戏当前倍率"), ("auto", "自动（按预算挑最大）"),
         ("1", "×1"), ("2", "×2"), ("3", "×3"), ("5", "×5"), ("10", "×10"), ("20", "×20")
@@ -66,7 +67,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func buildWindow() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 164),
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 240),
             styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
             defer: false
@@ -79,18 +80,48 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
         panel.center()
 
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 164))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 240))
         statusLabel = NSTextField(labelWithString: "正在检查状态…")
         statusLabel.font = .systemFont(ofSize: 14, weight: .medium)
-        statusLabel.frame = NSRect(x: 24, y: 112, width: 250, height: 24)
+        statusLabel.frame = NSRect(x: 24, y: 188, width: 250, height: 24)
         content.addSubview(statusLabel)
 
         settingsButton = NSButton(title: "⚙", target: self, action: #selector(showSettings))
         settingsButton.isBordered = false
         settingsButton.font = .systemFont(ofSize: 19)
         settingsButton.toolTip = "钓鱼助手设置"
-        settingsButton.frame = NSRect(x: 288, y: 105, width: 32, height: 32)
+        settingsButton.frame = NSRect(x: 288, y: 181, width: 32, height: 32)
         content.addSubview(settingsButton)
+
+        let multiplierLabel = NSTextField(labelWithString: "钓竿倍率")
+        multiplierLabel.frame = NSRect(x: 24, y: 142, width: 70, height: 22)
+        content.addSubview(multiplierLabel)
+        rodMultiplierPopup = NSPopUpButton(frame: NSRect(x: 96, y: 138, width: 222, height: 28), pullsDown: false)
+        rodMultiplierPopup.addItems(withTitles: rodMultiplierOptions.map { $0.1 })
+        let savedMultiplier = UserDefaults.standard.string(forKey: "settings.rodMultiplier") ?? "keep"
+        rodMultiplierPopup.selectItem(at: rodMultiplierOptions.firstIndex { $0.0 == savedMultiplier } ?? 0)
+        rodMultiplierPopup.target = self
+        rodMultiplierPopup.action = #selector(changeRodMultiplier(_:))
+        rodMultiplierPopup.toolTip = "固定倍率：钓竿次数 = 预算 ÷ 倍率。自动：每竿前挑不超过剩余预算（齿轮里设置）的最大倍率。下次启动生效。"
+        content.addSubview(rodMultiplierPopup)
+
+        let budgetLabel = NSTextField(labelWithString: "钓竿预算")
+        budgetLabel.frame = NSRect(x: 24, y: 104, width: 70, height: 22)
+        content.addSubview(budgetLabel)
+        let savedBudget = UserDefaults.standard.integer(forKey: "settings.rodBudget")
+        rodBudgetField = NSTextField(string: savedBudget > 0 ? String(savedBudget) : "")
+        rodBudgetField.placeholderString = "不限"
+        rodBudgetField.alignment = .right
+        rodBudgetField.frame = NSRect(x: 99, y: 102, width: 90, height: 25)
+        rodBudgetField.target = self
+        rodBudgetField.action = #selector(changeRodBudget(_:))
+        rodBudgetField.toolTip = "本轮最多用多少支钓竿；留空或 0 = 不限（按游戏当前倍率钓一小时）。下次启动生效。"
+        content.addSubview(rodBudgetField)
+        let budgetHint = NSTextField(labelWithString: "支，留空 = 不限")
+        budgetHint.font = .systemFont(ofSize: 11)
+        budgetHint.textColor = .secondaryLabelColor
+        budgetHint.frame = NSRect(x: 196, y: 106, width: 122, height: 18)
+        content.addSubview(budgetHint)
 
         baitToggle = NSButton(checkboxWithTitle: "使用鱼饵", target: self, action: #selector(toggleBaitUsage(_:)))
         baitToggle.state = UserDefaults.standard.bool(forKey: "settings.useBait") ? .on : .off
@@ -112,6 +143,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.contentView = content
     }
 
+    /// Parses the budget field; nil when it holds something other than a whole number ≥ 0.
+    private func currentRodBudget() -> Int? {
+        let text = rodBudgetField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return 0 }
+        guard let value = Int(text), value >= 0 else { return nil }
+        return value
+    }
+
+    @objc private func changeRodBudget(_ sender: NSTextField) {
+        if let budget = currentRodBudget() {
+            UserDefaults.standard.set(budget, forKey: "settings.rodBudget")
+        }
+    }
+
+    @objc private func changeRodMultiplier(_ sender: NSPopUpButton) {
+        UserDefaults.standard.set(rodMultiplierOptions[max(0, sender.indexOfSelectedItem)].0,
+                                  forKey: "settings.rodMultiplier")
+    }
+
     @objc private func toggleBaitUsage(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state == .on, forKey: "settings.useBait")
     }
@@ -124,7 +174,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let width: CGFloat = 380
-        let height: CGFloat = 662
+        let height: CGFloat = 598
         let window = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .utilityWindow],
@@ -147,8 +197,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("buttonY", "钓鱼按钮中心 Y（像素）"),
             ("baitCheckInterval", "鱼饵检测冷却（秒）"),
             ("baitMaxConsecutive", "每轮最多连续打窝次数"),
-            ("baitUseInterval", "连续打窝间隔（秒）"),
-            ("rodBudget", "本轮钓竿预算（0 = 不限）")
+            ("baitUseInterval", "连续打窝间隔（秒）")
         ]
         let defaults = UserDefaults.standard
         settingFields.removeAll()
@@ -164,16 +213,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             content.addSubview(field)
             settingFields[row.0] = field
         }
-
-        let multiplierLabel = NSTextField(labelWithString: "钓竿倍率")
-        multiplierLabel.frame = NSRect(x: 20, y: 152, width: 120, height: 22)
-        content.addSubview(multiplierLabel)
-        rodMultiplierPopup = NSPopUpButton(frame: NSRect(x: 160, y: 148, width: 200, height: 28), pullsDown: false)
-        rodMultiplierPopup.addItems(withTitles: rodMultiplierOptions.map { $0.1 })
-        let savedMultiplier = defaults.string(forKey: "settings.rodMultiplier") ?? "keep"
-        rodMultiplierPopup.selectItem(at: rodMultiplierOptions.firstIndex { $0.0 == savedMultiplier } ?? 0)
-        rodMultiplierPopup.toolTip = "固定倍率：钓竿次数 = 预算 ÷ 倍率。自动：每竿前挑不超过剩余预算的最大倍率。"
-        content.addSubview(rodMultiplierPopup)
 
         waitBaitCooldownCheckbox = NSButton(checkboxWithTitle: "等待冷却时间后再放鱼饵",
                                             target: nil, action: nil)
@@ -229,9 +268,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let buttonY = integer("buttonY"), buttonY >= 0, buttonY < referenceHeight,
               let baitCheckInterval = number("baitCheckInterval"), baitCheckInterval > 0,
               let baitMaxConsecutive = integer("baitMaxConsecutive"), (1...20).contains(baitMaxConsecutive),
-              let baitUseInterval = number("baitUseInterval"), baitUseInterval > 0,
-              let rodBudget = settingFields["rodBudget"]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                  .isEmpty == true ? 0 : integer("rodBudget"), rodBudget >= 0 else {
+              let baitUseInterval = number("baitUseInterval"), baitUseInterval > 0 else {
             let alert = NSAlert()
             alert.messageText = "设置值无效"
             alert.informativeText = "请填写有效的正数；按钮中心应位于参考画布范围内，非浮标抖动需小于间隔。"
@@ -254,9 +291,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         defaults.set(baitMaxConsecutive, forKey: "settings.baitMaxConsecutive")
         defaults.set(baitUseInterval, forKey: "settings.baitUseInterval")
         defaults.set(waitBaitCooldownCheckbox.state == .on, forKey: "settings.waitBaitCooldown")
-        defaults.set(rodBudget, forKey: "settings.rodBudget")
-        defaults.set(rodMultiplierOptions[max(0, rodMultiplierPopup.indexOfSelectedItem)].0,
-                     forKey: "settings.rodMultiplier")
         cancelSettings()
     }
 
@@ -276,6 +310,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startAssistant() {
+        guard let budget = currentRodBudget() else {
+            statusLabel.stringValue = "钓竿预算要填整数（留空 = 不限）"
+            return
+        }
+        UserDefaults.standard.set(budget, forKey: "settings.rodBudget")
         let task = Process()
         task.executableURL = URL(fileURLWithPath: python)
         let settings = UserDefaults.standard
