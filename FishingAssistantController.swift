@@ -434,7 +434,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 /// `FishingAssistantController --ocr-rgb WIDTH HEIGHT` reads raw RGB bytes from
 /// stdin and prints each line of text Vision finds. The Python script uses it to
 /// read the clover (luck) value, so it needs no OCR package of its own.
-func runOCRHelper(width: Int, height: Int) -> Int32 {
+/// `--ocr-boxes` does the same with Chinese enabled and puts the pixel box
+/// (`left top right bottom<TAB>`, top-left origin) in front of each line;
+/// ruins_explorer.py uses it to tell screens apart and to find buttons.
+func runOCRHelper(width: Int, height: Int, boxes: Bool) -> Int32 {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     guard width > 0, height > 0, data.count == width * height * 3,
           let provider = CGDataProvider(data: data as CFData),
@@ -446,17 +449,24 @@ func runOCRHelper(width: Int, height: Int) -> Int32 {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = false
+    if boxes { request.recognitionLanguages = ["zh-Hans", "en-US"] }
     do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return 3 }
     for observation in request.results ?? [] {
-        if let text = observation.topCandidates(1).first?.string { print(text) }
+        guard let text = observation.topCandidates(1).first?.string else { continue }
+        if boxes {
+            let box = observation.boundingBox
+            print(Int(box.minX * CGFloat(width)), Int((1 - box.maxY) * CGFloat(height)),
+                  Int(box.maxX * CGFloat(width)), Int((1 - box.minY) * CGFloat(height)), terminator: "\t")
+        }
+        print(text)
     }
     return 0
 }
 
 let commandLine = CommandLine.arguments
-if commandLine.count == 4, commandLine[1] == "--ocr-rgb",
+if commandLine.count == 4, ["--ocr-rgb", "--ocr-boxes"].contains(commandLine[1]),
    let width = Int(commandLine[2]), let height = Int(commandLine[3]) {
-    exit(runOCRHelper(width: width, height: height))
+    exit(runOCRHelper(width: width, height: height, boxes: commandLine[1] == "--ocr-boxes"))
 }
 
 let app = NSApplication.shared

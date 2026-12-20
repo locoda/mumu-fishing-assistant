@@ -53,7 +53,9 @@ Python 可从 [python.org](https://www.python.org/downloads/macos/) 安装。安
 
 3. 启动 MuMu 安卓实例，并打开游戏的钓鱼界面。
 
-4. 双击桌面上的 **MuMu钓鱼助手.app**，在置顶窗口点“启动钓鱼助手”。再次点击即可停止。关闭悬浮窗只会隐藏窗口；从桌面重新打开应用即可恢复显示。
+4. 双击项目里的 `start-window.command` 打开 Python 弹窗，钓鱼和遗迹探险都在里面启停，日志直接显示在窗口下方。需要一个带 Tk 8.6 以上的 Python（uv 或 python.org 的都带；Homebrew 的要另装 `python-tk`）。
+
+   也可以用原来的 Swift 悬浮窗（只有钓鱼）：双击桌面上的 **MuMu钓鱼助手.app**，在置顶窗口点“启动钓鱼助手”。再次点击即可停止。关闭悬浮窗只会隐藏窗口；从桌面重新打开应用即可恢复显示。
 
 ## 命令行运行
 
@@ -81,6 +83,22 @@ Python 可从 [python.org](https://www.python.org/downloads/macos/) 安装。安
 ```text
 ~/Library/Logs/MumuFishingAssistant.log
 ```
+
+## 遗迹探险刷图鉴
+
+先把游戏停在「遗迹探险」大厅（1 倍场），双击 `start-window.command` 打开 Python 弹窗，切到“遗迹探险”，填好火把剩多少就停，再点启动。“打完这轮停”会让当前这轮正常结束后再停。也可以在终端运行，不带参数时会问火把停止线：
+
+```bash
+.venv/bin/python3 ruins_explorer.py --stop-at 100
+```
+
+按一次 Ctrl-C = 打完这轮停，再按一次 = 立刻停。
+
+- 每轮开始前自动读一遍小队图鉴，各项合计与页面「总价值」对不上就停。
+- 一路前进，遇怪就打；拿到够门槛的破纪录宝藏后，遇到下一只怪就撤离。门槛默认：金/红档超过就算，紫档 +300，蓝档及以下 +100，在弹窗里可以直接改，命令行用 `--gold-margin` / `--purple-margin` / `--blue-margin`。分数按加成后的最终分算，点金、宝石等加成都正常收下。
+- 火把只在每轮打完回大厅时对照停止线，所以最后一轮可能多用十几支。
+- 遇到不认识的画面或读不准的分数，不点击，截图到 `~/Library/Logs/MumuRuinsExplorer/` 并弹通知后停止。
+- 仅 macOS，画布需为 1080×1920。钓鱼和遗迹探险不能同时运行。
 
 ## MuMu 与 ADB 连接
 
