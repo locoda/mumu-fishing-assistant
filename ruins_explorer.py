@@ -244,6 +244,7 @@ class Explorer:
         return classify(parse_ocr(ocr(self.args.ocr_helper, "--ocr-boxes", self.screenshot())))
 
     def tap(self, x: int, y: int, jitter: int = 10) -> None:
+        time.sleep(random.uniform(0, self.args.tap_delay))
         x += random.randint(-jitter, jitter)
         y += random.randint(-jitter, jitter)
         run_command([self.adb, "-s", self.serial, "shell", "input", "tap", str(x), str(y)], check=True, timeout=15)
@@ -492,6 +493,8 @@ def main() -> int:
     parser.add_argument("--gold-margin", type=int, default=0, help="金/红档要超过纪录多少才撤离")
     parser.add_argument("--purple-margin", type=int, default=300, help="紫档要超过纪录多少才撤离")
     parser.add_argument("--blue-margin", type=int, default=100, help="蓝档及以下要超过纪录多少才撤离")
+    parser.add_argument("--tap-delay", type=float, default=1.0,
+                        help="每次点击前随机多等 0 到这么多秒；0 = 不等")
     parser.add_argument("--adb", default=None)
     parser.add_argument("--serial", default=None)
     parser.add_argument("--ocr-helper", default=str(DEFAULT_OCR_HELPER))
@@ -513,6 +516,8 @@ def main() -> int:
         args.stop_at = int(answer or 0)
     if min(args.stop_at, args.rounds, args.gold_margin, args.purple_margin, args.blue_margin) < 0:
         parser.error("数值不能是负数")
+    if not 0 <= args.tap_delay <= 60:
+        parser.error("--tap-delay 要在 0 到 60 秒之间")
 
     from mumu_fishing_clicker import get_device, resolve_adb
     explorer = None

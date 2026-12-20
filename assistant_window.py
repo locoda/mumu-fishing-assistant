@@ -28,6 +28,7 @@ NUMBERS = {
     "rodBudget": (0, 0, 10**6), "luckMinValue": (0, 0, 8),
     "torchStopAt": (0, 0, 10**6), "goldMargin": (0, 0, 10**5),
     "purpleMargin": (300, 0, 10**5), "blueMargin": (100, 0, 10**5),
+    "tapDelay": (1.0, 0, 60),
     "buttonJitter": (20, 0, 200), "bobberCooldown": (0.3, 0.01, 60), "bobberJitter": (0.05, 0, 60),
     "bobberTimeOffsetMs": (0.0, -5000, 5000), "noBobberInterval": (1.0, 0.1, 600),
     "noBobberJitter": (0.2, 0, 600), "buttonX": (540, 0, 10**4), "buttonY": (1580, 0, 10**4),
@@ -40,6 +41,7 @@ LABELS = {
     "rodBudget": "钓竿预算（0 = 不限）", "luckMinValue": "幸运值低于几就停（0 = 不管）",
     "torchStopAt": "火把剩到几支就停", "goldMargin": "金/红档：超过纪录多少撤离",
     "purpleMargin": "紫档：超过纪录多少撤离", "blueMargin": "蓝档及以下：超过纪录多少撤离",
+    "tapDelay": "每次点击前随机多等（最多几秒）",
     "buttonJitter": "按钮位置随机偏移 ± 像素", "bobberCooldown": "浮标阶段最短冷却（秒）",
     "bobberJitter": "浮标阶段额外随机延时（秒）", "bobberTimeOffsetMs": "浮标时机偏移（ms，正延后负提前）",
     "noBobberInterval": "非浮标阶段间隔（秒）", "noBobberJitter": "非浮标阶段随机抖动（±秒）",
@@ -49,7 +51,7 @@ LABELS = {
     "baitUseInterval": "连续打窝间隔（秒）",
 }
 MAIN_FISHING = ("rodBudget", "luckMinValue")
-MAIN_RUINS = ("torchStopAt", "goldMargin", "purpleMargin", "blueMargin")
+MAIN_RUINS = ("torchStopAt", "goldMargin", "purpleMargin", "blueMargin", "tapDelay")
 ADVANCED = [key for key in NUMBERS if key not in MAIN_FISHING + MAIN_RUINS]
 
 
@@ -89,7 +91,7 @@ def build_command(mode, s):
     if mode == "ruins":
         return command + ["--stop-at", str(s["torchStopAt"]), "--gold-margin", str(s["goldMargin"]),
                           "--purple-margin", str(s["purpleMargin"]), "--blue-margin", str(s["blueMargin"]),
-                          "--ocr-helper", str(OCR_HELPER)]
+                          "--tap-delay", str(s["tapDelay"]), "--ocr-helper", str(OCR_HELPER)]
     command += ["--start", "--no-bobber-interval", str(s["noBobberInterval"]),
                 "--no-bobber-jitter", str(s["noBobberJitter"]),
                 "--button", str(s["buttonX"]), str(s["buttonY"]),
@@ -159,7 +161,8 @@ class Window:
         ruins = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(ruins, text="遗迹探险")
         self.add_numbers(ruins, MAIN_RUINS, 0, self.entries)
-        ttk.Label(ruins, text="门槛按加成后的最终分算（含点金、宝石）。\n先停在遗迹探险大厅（1 倍场）再启动。").grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(ruins, text="门槛按加成后的最终分算（含点金、宝石）。\n先停在遗迹探险大厅（1 倍场）再启动。").grid(
+            row=len(MAIN_RUINS), column=0, columnspan=2, sticky="w", pady=4)
         self.tabs.select(1 if self.settings["mode"] == "ruins" else 0)
 
         self.status = ttk.Label(body, text="已停止")
