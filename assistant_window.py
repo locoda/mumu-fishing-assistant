@@ -161,7 +161,7 @@ class Window:
         ruins = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(ruins, text="遗迹探险")
         self.add_numbers(ruins, MAIN_RUINS, 0, self.entries)
-        ttk.Label(ruins, text="门槛按加成后的最终分算（含点金、宝石）。\n先停在遗迹探险大厅（1 倍场）再启动。").grid(
+        ttk.Label(ruins, text="门槛按加成后的最终分算（含点金、宝石）。\n停在遗迹探险大厅（1 倍场）或一轮中间都能启动。").grid(
             row=len(MAIN_RUINS), column=0, columnspan=2, sticky="w", pady=4)
         self.tabs.select(1 if self.settings["mode"] == "ruins" else 0)
 

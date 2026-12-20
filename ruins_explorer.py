@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import random
 import re
 import signal
@@ -25,6 +26,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OCR_HELPER = ROOT / "dist" / "MuMu钓鱼助手.app" / "Contents" / "MacOS" / "FishingAssistantController"
 DEFAULT_SHOT_DIR = Path.home() / "Library" / "Logs" / "MumuRuinsExplorer"
+# 上次读到的图鉴，和这一轮要保住的宝藏；跑图中途启动时靠它接着判断。
+STATE_PATH = Path.home() / "Library" / "Application Support" / "MumuFishingAssistant" / "ruins-state.json"
+STATE_MAX_AGE = 24 * 3600
 REFERENCE_W, REFERENCE_H = 1080, 1920
 
 # 图鉴档次 → 比纪录高多少才值得撤离（0 = 超过就算）。
@@ -220,6 +224,7 @@ class Explorer:
         self.dead_taps = 0
         self.torches: int | None = None
         self.frame: np.ndarray | None = None
+        self.dex_time = 0.0
         self.shot_dir = Path(args.shot_dir).expanduser()
         self.shot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -243,8 +248,10 @@ class Explorer:
     def look(self) -> Screen:
         return classify(parse_ocr(ocr(self.args.ocr_helper, "--ocr-boxes", self.screenshot())))
 
-    def tap(self, x: int, y: int, jitter: int = 10) -> None:
+    def pause(self) -> None:
         time.sleep(random.uniform(0, self.args.tap_delay))
+
+    def tap(self, x: int, y: int, jitter: int = 10) -> None:
         x += random.randint(-jitter, jitter)
         y += random.randint(-jitter, jitter)
         run_command([self.adb, "-s", self.serial, "shell", "input", "tap", str(x), str(y)], check=True, timeout=15)
@@ -268,16 +275,26 @@ class Explorer:
             time.sleep(0.4)
 
     def tap_until_gone(self, screen: Screen, x: int, y: int, *next_kinds: str,
-                       settle: float = 1.0, timeout: float = 12.0) -> Screen:
-        """点一下并等到换了界面；还停在原界面 4 秒以上就当点空了，再点，最多 3 次。"""
+                       settle: float = 1.0, timeout: float = 12.0, running_for: float = 0.0) -> Screen:
+        """点一下并等到换了界面；还停在原界面 4 秒以上就当点空了，再点，最多 3 次。
+
+        running_for：跑图画面要连续出现这么久才算数。战斗结算前会先露出几秒跑图画面。
+        """
         for _ in range(3):
+            self.pause()
             self.tap(x, y)
             time.sleep(settle)
             retry_at = time.monotonic() + 4.0
             deadline = time.monotonic() + timeout
+            running_since = None
             while True:
                 current = self.look()
-                if current.kind in next_kinds:
+                if current.kind != "running":
+                    running_since = None
+                elif running_since is None:
+                    running_since = time.monotonic()
+                if current.kind in next_kinds and (
+                        running_since is None or time.monotonic() - running_since >= running_for):
                     return current
                 if current.kind == screen.kind and time.monotonic() >= retry_at:
                     print("  点击没反应，重点一次", flush=True)
@@ -286,6 +303,41 @@ class Explorer:
                     raise StopRun(f"点完以后等不到预期画面，当前：{current.kind}")
                 time.sleep(0.4)
         raise StopRun(f"在 {screen.kind} 画面点了 3 次都没反应")
+
+    # ---- 中途接手 ----
+    def save_state(self, keep: dict[str, int], floor: int | None = None) -> None:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(json.dumps({"records": self.records, "dex_time": self.dex_time, "keep": keep,
+                                          "floor": floor, "saved": time.time()}, ensure_ascii=False), "utf-8")
+
+    def resume_round(self, screen: Screen) -> Screen:
+        """从一轮中间接着跑。跑图时打不开图鉴，用上次读到的纪录。"""
+        try:
+            state = json.loads(STATE_PATH.read_text("utf-8"))
+            records = {name: int(score) for name, score in state["records"].items() if name in TREASURES}
+            age = time.time() - float(state["dex_time"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            records, age = {}, 0.0
+        if not records:
+            raise StopRun("中途启动需要先读过一次图鉴；请打完这轮，回大厅再启动")
+        if age > STATE_MAX_AGE:
+            raise StopRun("上次读图鉴已超过 24 小时，可能换期了；请打完这轮，回大厅再启动")
+        if any(re.search(r"([2-9]|\d\d)\s*倍场", t.text) for t in screen.texts):
+            raise StopRun("这一轮不是 1 倍场，不接手")
+        self.records, self.dex_time = records, float(state["dex_time"])
+        floor = parse_floor(screen)
+        keep: dict[str, int] = {}
+        # 楼层没倒退、又是半小时内的记录，就当作还是脚本刚才跑的那一轮。
+        if (state.get("keep") and floor is not None and floor >= (state.get("floor") or 0)
+                and time.time() - float(state.get("saved", 0)) < 1800):
+            keep = {name: int(score) for name, score in state["keep"].items() if name in TREASURES}
+        self.rounds += 1
+        print(f"从第 {floor or '?'} 层接着跑，图鉴用 {age / 60:.0f} 分钟前读到的", flush=True)
+        if keep:
+            print("  本轮要保住：" + "，".join(f"{n} {s}" for n, s in keep.items()) + "，下一只怪撤离", flush=True)
+        else:
+            print("  注意：接手前你自己拿到的宝藏不会检查，有破纪录的请先手动撤离", flush=True)
+        return self.explore(screen, keep)
 
     # ---- 图鉴 ----
     def read_dex(self, lobby: Screen) -> Screen:
@@ -322,7 +374,8 @@ class Explorer:
             print("图鉴纪录：" + "，".join(f"{n} {s}" for n, s in records.items()), flush=True)
             if missing:
                 print(f"未解锁（拿到就算破纪录）：{'、'.join(missing)}", flush=True)
-        self.records = records
+        self.records, self.dex_time = records, time.time()
+        self.save_state({})
         return self.tap_until_gone(dex, 540, 1848, "lobby")
 
     # ---- 一轮 ----
@@ -344,12 +397,18 @@ class Explorer:
         go = lobby.find("去探险")
         print(f"第 {self.rounds} 轮开始，火把 {self.torches}", flush=True)
         screen = self.tap_until_gone(lobby, *go.center, "running", "treasure", "buff", "monster", settle=2.0)
-        return self.explore(screen)
+        return self.explore(screen, {})
 
-    def explore(self, screen: Screen) -> Screen:
-        keep: dict[str, int] = {}          # 本轮要保住的破纪录宝藏
+    def explore(self, screen: Screen, keep: dict[str, int]) -> Screen:
+        """跑到这一轮结束；keep 是本轮要保住的破纪录宝藏。"""
+        floor = parse_floor(screen)
         while True:
             if screen.kind == "running":
+                # 随机等完再看一眼，画面没变才点，免得点到刚弹出来的东西上。
+                self.pause()
+                screen = self.wait_for("running", "treasure", "buff", "monster", "result", "lobby")
+                if screen.kind != "running":
+                    continue
                 floor, torches = parse_floor(screen), parse_torches(screen)
                 self.torches = torches if torches is not None else self.torches
                 if torches == 0:
@@ -368,6 +427,7 @@ class Explorer:
                     self.save_shot(f"treasure-{score}")
                 if hit:
                     keep[name] = max(score, keep.get(name, 0))
+                    self.save_state(keep, floor)
                 screen = self.tap_until_gone(Screen("treasure"), 540, 1090,
                                              "running", "buff", "monster", "result", settle=1.5)
             elif screen.kind == "buff":
@@ -384,16 +444,21 @@ class Explorer:
                 action = "撤离" if keep else "战斗"
                 print(f"  怪物（{rate}）：{action}", flush=True)
                 screen = self.tap_until_gone(screen, *screen.find(action).center,
-                                             "running", "treasure", "buff", "result", settle=2.5, timeout=25)
+                                             "running", "treasure", "buff", "result", "lobby",
+                                             settle=2.5, timeout=25, running_for=5.0)
             elif screen.kind == "result":
                 return self.finish(screen, keep)
+            elif screen.kind == "lobby":
+                print("  已经回到大厅，这一轮结束（没看到结束页）", flush=True)
+                self.save_state({})
+                return screen
 
     def after_forward(self, floor: int | None, torches: int | None) -> Screen:
         """前进后：等到弹窗，或楼层/火把变了的空层；都没变就回去重点一次。"""
         same_screen = 0
         for _ in range(25):
             screen = self.look()
-            if screen.kind in ("treasure", "buff", "monster", "result"):
+            if screen.kind in ("treasure", "buff", "monster", "result", "lobby"):
                 self.dead_taps = 0
                 return screen
             if screen.kind == "running":
@@ -420,14 +485,18 @@ class Explorer:
         print(f"  结束：总收益 {amount}，新纪录标记 {marked} 个", flush=True)
         for name, score in keep.items():
             self.new_records.append(f"{name} {self.records.get(name, '无')} → {score}")
+        self.save_state({})
         button = [t for t in screen.texts if "收下" in t.text][-1]
         return self.tap_until_gone(screen, *button.center, "lobby", settle=2.5, timeout=20)
 
     # ---- 主循环 ----
     def run(self) -> None:
-        screen = self.look()
+        try:
+            screen = self.wait_for("lobby", "running", "treasure", "buff", "monster", "result", timeout=6)
+        except StopRun:
+            raise StopRun("请停在遗迹探险大厅，或者一轮跑图的画面，再启动") from None
         if screen.kind != "lobby":
-            raise StopRun(f"请先停在遗迹探险大厅再启动（当前：{screen.kind}）")
+            screen = self.resume_round(screen)
         while True:
             self.torches = parse_torches(screen)
             if self.torches is None:
@@ -487,7 +556,7 @@ def notify(message: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="遗迹探险刷图鉴（先停在遗迹探险大厅）")
+    parser = argparse.ArgumentParser(description="遗迹探险刷图鉴（停在大厅或一轮中间都能启动）")
     parser.add_argument("--stop-at", type=int, default=None, help="火把剩到这个数就停（每轮打完回大厅时检查）")
     parser.add_argument("--rounds", type=int, default=0, help="最多打几轮；0 = 不限")
     parser.add_argument("--gold-margin", type=int, default=0, help="金/红档要超过纪录多少才撤离")
