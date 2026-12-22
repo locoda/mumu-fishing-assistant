@@ -53,7 +53,7 @@ Python 可从 [python.org](https://www.python.org/downloads/macos/) 安装。安
 
 3. 启动 MuMu 安卓实例，并打开游戏的钓鱼界面。
 
-4. 双击项目里的 `start-window.command` 打开 Python 弹窗，钓鱼和遗迹探险都在里面启停，日志直接显示在窗口下方。需要一个带 Tk 8.6 以上的 Python（uv 或 python.org 的都带；Homebrew 的要另装 `python-tk`）。
+4. 运行一次 `./install-shortcut.command`，之后用 Spotlight 搜 **塔塔冒险助手** 就能打开 Python 弹窗（也可以直接双击项目里的 `start-window.command`）。钓鱼和遗迹探险都在里面启停，日志直接显示在窗口下方。需要一个带 Tk 8.6 以上的 Python（uv 或 python.org 的都带；Homebrew 的要另装 `python-tk`）。
 
    也可以用原来的 Swift 悬浮窗（只有钓鱼）：双击桌面上的 **MuMu钓鱼助手.app**，在置顶窗口点“启动钓鱼助手”。再次点击即可停止。关闭悬浮窗只会隐藏窗口；从桌面重新打开应用即可恢复显示。
 

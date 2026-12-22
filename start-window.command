@@ -10,5 +10,8 @@ for PY in "$ROOT/.venv/bin/python3" \
     exec "$PY" "$ROOT/assistant_window.py"
   fi
 done
-echo "没有找到带弹窗库（Tk 8.6+）的 Python。可以运行：brew install python-tk"
+MESSAGE="没有找到带弹窗库（Tk 8.6+）的 Python。可以在终端运行：brew install python-tk"
+echo "$MESSAGE"
+# 从塔塔冒险助手 app 打开时没有终端，用对话框提示。
+[[ -t 1 ]] || osascript -e "display alert \"$MESSAGE\"" >/dev/null 2>&1
 exit 1
