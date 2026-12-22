@@ -169,7 +169,8 @@ def read_score(helper: str, rgb: np.ndarray, rare: bool, label: Text | None = No
     if label is not None:
         # 普通弹窗靠下面的高度过滤去掉金币图标；大弹窗没有这一步，直接跳过图标宽度。
         x0 = label.right + (100 if rare else 10)
-        x1 = min(x0 + 350, REFERENCE_W)
+        # 大弹窗右边的背景花纹会被认成字，只留够五位数的宽度。
+        x1 = min(x0 + (180 if rare else 350), REFERENCE_W)
     crop = rgb[y0:y1, x0:x1].astype(np.int16)
     red, green, blue = crop[..., 0], crop[..., 1], crop[..., 2]
     mask = (red > 225) & (green > 200) & (blue < 140) if rare else crop.min(axis=2) > 200
@@ -196,8 +197,11 @@ def parse_treasure(helper: str, rgb: np.ndarray, texts: list[Text]) -> tuple[str
     rare = found[0].top < 800
     label = next((t for t in texts if "最高价值" in t.text), None)
     score = read_score(helper, rgb, rare, label)
-    if rare and label is not None and score not in [as_number(t.text) for t in texts]:
-        return None      # ×3 的大弹窗还没见过实物，要和整屏识别一致才信
+    if rare and label is not None:
+        # ×3 的大弹窗样本少，再和整屏识别对一遍；整屏结果常把图标读成括号，只比数字。
+        row = [t.text for t in texts if abs(t.center[1] - label.center[1]) < 40]
+        if str(score) not in re.findall(r"\d+", " ".join(row)):
+            return None
     return (found[1], score) if score is not None else None
 
 
@@ -488,8 +492,8 @@ class Explorer:
         screen = self.wait_for("result")
         self.save_shot("result")
         total = screen.find("总收益")
-        amount = next((t.text for t in screen.texts if total and t is not total
-                       and abs(t.center[1] - total.center[1]) < 60 and re.search(r"\d", t.text)), total.text)
+        amount = next((m.group() for t in screen.texts if abs(t.center[1] - total.center[1]) < 60
+                       and (m := re.search(r"\d+", t.text))), "没读到")
         marked = sum("新纪录" in t.text for t in screen.texts)
         print(f"  结束：总收益 {amount}，新纪录标记 {marked} 个", flush=True)
         for name, score in keep.items():
