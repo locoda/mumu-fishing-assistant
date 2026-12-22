@@ -159,12 +159,17 @@ SCORE_BOX = (520, 1115, 700, 1185)
 SCORE_BOX_RARE = (520, 1140, 800, 1220)
 
 
-def read_score(helper: str, rgb: np.ndarray, rare: bool) -> int | None:
+def read_score(helper: str, rgb: np.ndarray, rare: bool, label: Text | None = None) -> int | None:
     """抠出数字颜色、变成黑白图再识别；两种放大倍数读数一致才算。
 
     直接识别带描边的黄字会丢尾数（实测 2981 读成 298 或 2987）。
+    label：「好事成三」的弹窗在分数前多了「最高价值」，数字被挤到它右边。
     """
     x0, y0, x1, y1 = SCORE_BOX_RARE if rare else SCORE_BOX
+    if label is not None:
+        # 普通弹窗靠下面的高度过滤去掉金币图标；大弹窗没有这一步，直接跳过图标宽度。
+        x0 = label.right + (100 if rare else 10)
+        x1 = min(x0 + 350, REFERENCE_W)
     crop = rgb[y0:y1, x0:x1].astype(np.int16)
     red, green, blue = crop[..., 0], crop[..., 1], crop[..., 2]
     mask = (red > 225) & (green > 200) & (blue < 140) if rare else crop.min(axis=2) > 200
@@ -188,7 +193,11 @@ def parse_treasure(helper: str, rgb: np.ndarray, texts: list[Text]) -> tuple[str
     found = next(((t, name) for t in texts if (name := match_treasure(t.text))), None)
     if found is None:
         return None
-    score = read_score(helper, rgb, rare=found[0].top < 800)
+    rare = found[0].top < 800
+    label = next((t for t in texts if "最高价值" in t.text), None)
+    score = read_score(helper, rgb, rare, label)
+    if rare and label is not None and score not in [as_number(t.text) for t in texts]:
+        return None      # ×3 的大弹窗还没见过实物，要和整屏识别一致才信
     return (found[1], score) if score is not None else None
 
 
