@@ -159,6 +159,40 @@ SCORE_BOX = (520, 1115, 700, 1185)
 SCORE_BOX_RARE = (520, 1140, 800, 1220)
 
 
+def rare_digits(mask: np.ndarray, x0: int, centered: bool) -> np.ndarray | None:
+    """大弹窗：只留数字色块，去掉伸进来的宝藏图案、背景和彩纸；有数字被挡住时返回 None。
+
+    实测每个数字都是单独一块：顶边在裁切区第 19 行，高 40～41 px，宽 16～29 px。
+    """
+    height, width = mask.shape
+    left = mask.copy()
+    digits = np.zeros_like(mask)
+    boxes = []
+    for y, x in zip(*np.nonzero(mask)):
+        if not left[y, x]:
+            continue
+        left[y, x] = False
+        stack, block = [(y, x)], []
+        while stack:
+            cy, cx = stack.pop()
+            block.append((cy, cx))
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < height and 0 <= nx < width and left[ny, nx]:
+                    left[ny, nx] = False
+                    stack.append((ny, nx))
+        ys, xs = np.array(block).T
+        if abs(ys.min() - 19) <= 2 and 38 <= np.ptp(ys) + 1 <= 43 and 12 <= np.ptp(xs) + 1 <= 34:
+            digits[ys, xs] = True
+            boxes.append((int(xs.min()), int(xs.max())))
+    boxes.sort()
+    if not boxes or any(b[0] - a[1] > 14 for a, b in zip(boxes, boxes[1:])):
+        return None
+    # 「图标 + 分数」整体居中，数字左右边之和固定在 1174 上下；少一位会差 25 以上。
+    if centered and abs(2 * x0 + boxes[0][0] + boxes[-1][1] - 1174) > 10:
+        return None
+    return digits
+
+
 def read_score(helper: str, rgb: np.ndarray, rare: bool, label: Text | None = None) -> int | None:
     """抠出数字颜色、变成黑白图再识别；两种放大倍数读数一致才算。
 
@@ -174,7 +208,11 @@ def read_score(helper: str, rgb: np.ndarray, rare: bool, label: Text | None = No
     crop = rgb[y0:y1, x0:x1].astype(np.int16)
     red, green, blue = crop[..., 0], crop[..., 1], crop[..., 2]
     mask = (red > 225) & (green > 200) & (blue < 140) if rare else crop.min(axis=2) > 200
-    if not rare:
+    if rare:
+        mask = rare_digits(mask, x0, centered=label is None)
+        if mask is None:
+            return None
+    else:
         # 普通弹窗的数字都正好 40 px 高；左边金币图标的碎片不是，按列去掉。
         columns = np.flatnonzero(mask.any(axis=0))
         for group in np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1):
